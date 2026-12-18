@@ -1,0 +1,181 @@
+name: Windows Server 2022 + Tailscale + Downloads.bat
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-2022
+    timeout-minutes: 350
+
+    steps:
+      - name: Install Tailscale
+        shell: pwsh
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+
+          $process = Start-Process msiexec.exe `
+            -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" `
+            -Wait -PassThru
+
+          if ($process.ExitCode -notin @(0, 3010)) {
+              throw "Tailscale installation failed"
+          }
+
+          Remove-Item $installerPath -Force
+
+      - name: Establish Tailscale Connection
+        shell: pwsh
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          & $tsExe up `
+            --auth-key="$env:TS_AUTHKEY" `
+            --hostname="gh-runner-$env:GITHUB_RUN_ID"
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Tailscale connection failed"
+          }
+
+          $tsIP = $null
+
+          for ($i = 0; $i -lt 10; $i++) {
+              $tsIP = & $tsExe ip -4
+
+              if ($tsIP) {
+                  break
+              }
+
+              Start-Sleep -Seconds 5
+          }
+
+          if (-not $tsIP) {
+              throw "Tailscale IP not assigned"
+          }
+
+          "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+      - name: Configure RDP Settings
+        shell: pwsh
+        run: |
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name "fDenyTSConnections" -Value 0
+
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "UserAuthentication" -Value 1
+
+          Get-NetFirewallRule -DisplayGroup "Remote Desktop" `
+            -ErrorAction SilentlyContinue |
+            Disable-NetFirewallRule
+
+          Get-NetFirewallRule -DisplayName "RDP-Tailscale" `
+            -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule
+
+          New-NetFirewallRule `
+            -DisplayName "RDP-Tailscale" `
+            -Direction Inbound `
+            -Action Allow `
+            -Protocol TCP `
+            -LocalPort 3389 `
+            -LocalAddress $env:TAILSCALE_IP `
+            -RemoteAddress "100.64.0.0/10"
+
+          Restart-Service -Name TermService -Force
+
+      - name: Create RDP User
+        shell: pwsh
+        run: |
+          $password = 'Malik168##**'
+          Write-Output "::add-mask::$password"
+
+          $securePass = ConvertTo-SecureString `
+            $password -AsPlainText -Force
+
+          if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
+              New-LocalUser `
+                -Name "RDP" `
+                -Password $securePass `
+                -AccountNeverExpires
+          } else {
+              Set-LocalUser -Name "RDP" -Password $securePass
+              Enable-LocalUser -Name "RDP"
+          }
+
+          $user = Get-LocalUser -Name "RDP"
+
+          $members = Get-LocalGroupMember `
+            -Group "Remote Desktop Users"
+
+          if ($user.SID -notin $members.SID) {
+              Add-LocalGroupMember `
+                -Group "Remote Desktop Users" `
+                -Member $user
+          }
+
+          Write-Host "RDP user created successfully"
+
+      - name: Download Downloads.bat
+        shell: pwsh
+        run: |
+          $downloadUrl = "https://gitlab.com/MR.English2008/pcme_rdp/-/raw/main/Downloads.bat"
+          $downloadPath = "C:\Users\Public\Desktop\Downloads.bat"
+
+          Invoke-WebRequest `
+            -Uri $downloadUrl `
+            -OutFile $downloadPath
+
+          if (Test-Path $downloadPath) {
+              Write-Host "Downloads.bat downloaded to Desktop"
+          } else {
+              throw "Download failed"
+          }
+
+      - name: Verify RDP Accessibility
+        shell: pwsh
+        run: |
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+
+          $testResult = Test-NetConnection `
+            -ComputerName $env:TAILSCALE_IP `
+            -Port 3389
+
+          if (-not $testResult.TcpTestSucceeded) {
+              throw "RDP connectivity test failed"
+          }
+
+          Write-Host "RDP connectivity successful"
+
+      - name: Maintain Connection
+        shell: pwsh
+        run: |
+          Write-Host "=========================="
+          Write-Host "       RDP ACCESS"
+          Write-Host "=========================="
+          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "Username: RDP"
+          Write-Host "=========================="
+
+          $endTime = (Get-Date).AddMinutes(340)
+
+          while ((Get-Date) -lt $endTime) {
+              Write-Host "[$(Get-Date)] RDP Active"
+              Start-Sleep -Seconds 300
+          }
+
+      - name: Disconnect Tailscale
+        if: always()
+        shell: pwsh
+        run: |
+          $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          if (Test-Path $tsExe) {
+              & $tsExe logout
+          }
